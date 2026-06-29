@@ -1,0 +1,391 @@
+#!/usr/bin/env python3
+"""Slim bloated Codex CLI session JSONL files safely.
+
+This targets Codex rollout JSONL files under ~/.codex/sessions. It preserves
+user/assistant messages and task events, while replacing large tool outputs
+such as data:image base64 blobs and long logs with compact summaries.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import sqlite3
+import sys
+import tempfile
+import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+
+DEFAULT_LIMIT_MB = 5.0
+DEFAULT_THRESHOLD = 4096
+CODEX_HOME = Path(os.environ.get("CODEX_HOME", Path.home() / ".codex")).expanduser()
+SESSIONS_DIR = CODEX_HOME / "sessions"
+BACKUPS_DIR = CODEX_HOME / "backups"
+GOALS_DB = CODEX_HOME / "goals_1.sqlite"
+
+BASE64_RE = re.compile(r"data:image/([a-zA-Z0-9.+-]+);base64,([A-Za-z0-9+/=\n\r]+)")
+
+
+@dataclass
+class SessionStats:
+    path: Path
+    size_before: int
+    size_after: int
+    lines: int
+    changed_outputs: int
+    changed_reasoning: int
+    changed_compacted: int
+    appended_task_complete: bool
+    paused_goal: bool
+    backup_path: Path | None
+
+    @property
+    def saved(self) -> int:
+        return self.size_before - self.size_after
+
+
+def human_bytes(n: int) -> str:
+    units = ["B", "KB", "MB", "GB"]
+    v = float(n)
+    for unit in units:
+        if v < 1024 or unit == units[-1]:
+            return f"{v:.1f}{unit}" if unit != "B" else f"{int(v)}B"
+        v /= 1024
+    return f"{n}B"
+
+
+def iter_rollouts() -> list[Path]:
+    if not SESSIONS_DIR.exists():
+        return []
+    return sorted(SESSIONS_DIR.rglob("rollout-*.jsonl"))
+
+
+def load_text(path: Path) -> str:
+    return path.read_text(encoding="utf-8", errors="replace")
+
+
+def session_id_from_path(path: Path) -> str | None:
+    name = path.name
+    if not name.startswith("rollout-") or not name.endswith(".jsonl"):
+        return None
+    stem = name.removeprefix("rollout-").removesuffix(".jsonl")
+    parts = stem.split("-")
+    if len(parts) >= 7:
+        return "-".join(parts[-5:])
+    return stem
+
+
+def session_matches_project(path: Path, project: str) -> bool:
+    needle = str(Path(project).expanduser())
+    try:
+        text = load_text(path)
+    except OSError:
+        return False
+    return needle in text
+
+
+def find_sessions(project: str | None, session: str | None, min_size: int = 0) -> list[Path]:
+    paths = iter_rollouts()
+    result: list[Path] = []
+    for path in paths:
+        try:
+            if path.stat().st_size < min_size:
+                continue
+        except OSError:
+            continue
+        if session:
+            sid = session_id_from_path(path) or ""
+            if session not in sid and session not in path.name:
+                continue
+        if project and not session_matches_project(path, project):
+            continue
+        result.append(path)
+    return sorted(result, key=lambda p: p.stat().st_mtime, reverse=True)
+
+
+def payload_of(obj: dict[str, Any]) -> dict[str, Any]:
+    payload = obj.get("payload")
+    return payload if isinstance(payload, dict) else {}
+
+
+def collect_call_names(lines: list[str]) -> dict[str, str]:
+    call_names: dict[str, str] = {}
+    for line in lines:
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        payload = payload_of(obj)
+        if payload.get("type") in {"function_call", "custom_tool_call"}:
+            call_id = payload.get("call_id")
+            name = payload.get("name") or payload.get("tool_name") or "tool_call"
+            if isinstance(call_id, str):
+                call_names[call_id] = str(name)
+    return call_names
+
+
+def summarize_text(text: str, *, line_no: int, call_id: str | None, tool: str, threshold: int, backup_path: Path | None) -> str | None:
+    encoded = text.encode("utf-8", errors="replace")
+    if len(encoded) <= threshold and "base64," not in text:
+        return None
+
+    sha = hashlib.sha256(encoded).hexdigest()[:16]
+    backup = str(backup_path) if backup_path else "<created on --apply>"
+
+    base64_matches = list(BASE64_RE.finditer(text))
+    if base64_matches:
+        image_notes = []
+        for idx, match in enumerate(base64_matches, 1):
+            b64 = match.group(2)
+            image_notes.append(
+                f"image#{idx}: format={match.group(1)}, base64_chars={len(b64)}, sha256={hashlib.sha256(b64.encode()).hexdigest()[:16]}"
+            )
+        return (
+            f"[Codex session slimmed large image/tool output. tool={tool}, line={line_no}, "
+            f"call_id={call_id}, original_bytes={len(encoded)}, sha256={sha}. Full original backup: {backup}]\n"
+            + "\n".join(image_notes)
+        )
+
+    head = text.replace("\r", "")[:1200]
+    tail = text.replace("\r", "")[-800:] if len(text) > 2200 else ""
+    return (
+        f"[Codex session slimmed long tool output. tool={tool}, line={line_no}, "
+        f"call_id={call_id}, original_bytes={len(encoded)}, sha256={sha}. Full original backup: {backup}]\n"
+        f"--- head ---\n{head}\n"
+        f"--- tail ---\n{tail}"
+    )
+
+
+def build_slimmed_lines(path: Path, *, threshold: int, strip_reasoning: bool, backup_path: Path | None) -> tuple[list[str], dict[str, Any]]:
+    lines = load_text(path).splitlines()
+    call_names = collect_call_names(lines)
+    new_lines: list[str] = []
+    changed_outputs = 0
+    changed_reasoning = 0
+    changed_compacted = 0
+    last_started: tuple[int, dict[str, Any]] | None = None
+    complete_after_last_started = False
+    last_agent_message: str | None = None
+
+    for idx, line in enumerate(lines, 1):
+        obj = json.loads(line)
+        payload = payload_of(obj)
+        ptype = payload.get("type")
+        changed = False
+
+        if obj.get("type") == "event_msg":
+            if ptype == "task_started":
+                last_started = (idx, payload)
+                complete_after_last_started = False
+            elif ptype == "task_complete" and last_started is not None:
+                complete_after_last_started = True
+            elif ptype == "agent_message" and isinstance(payload.get("message"), str):
+                last_agent_message = payload["message"]
+
+        if obj.get("type") == "response_item" and ptype in {"function_call_output", "custom_tool_call_output"}:
+            key = "output" if "output" in payload else "content" if "content" in payload else None
+            if key:
+                raw = payload.get(key)
+                text = raw if isinstance(raw, str) else json.dumps(raw, ensure_ascii=False)
+                call_id = payload.get("call_id")
+                tool = call_names.get(str(call_id), "tool_call")
+                summary = summarize_text(
+                    text,
+                    line_no=idx,
+                    call_id=str(call_id) if call_id else None,
+                    tool=tool,
+                    threshold=threshold,
+                    backup_path=backup_path,
+                )
+                if summary is not None:
+                    payload[key] = summary
+                    changed_outputs += 1
+                    changed = True
+
+        if strip_reasoning and obj.get("type") == "response_item" and ptype == "reasoning":
+            if payload.get("encrypted_content"):
+                payload.pop("encrypted_content", None)
+                payload.setdefault("summary", [])
+                payload["note"] = f"encrypted reasoning removed by codex-session-slim; full original backup: {backup_path or '<created on --apply>'}"
+                changed_reasoning += 1
+                changed = True
+
+        if obj.get("type") == "compacted" and isinstance(obj.get("replacement_history"), list):
+            count = len(obj["replacement_history"])
+            if count:
+                obj["replacement_history"] = []
+                msg = str(obj.get("message") or "")
+                obj["message"] = (
+                    msg[:3000]
+                    + f"\n[replacement_history with {count} items removed by codex-session-slim; full original backup: {backup_path or '<created on --apply>'}]"
+                )
+                changed_compacted += 1
+                changed = True
+
+        new_lines.append(json.dumps(obj, ensure_ascii=False, separators=(",", ":")) if changed else line)
+
+    appended_task_complete = False
+    if last_started is not None and not complete_after_last_started:
+        now = int(time.time())
+        ts = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        started_at = int(last_started[1].get("started_at") or now)
+        event = {
+            "timestamp": ts,
+            "type": "event_msg",
+            "payload": {
+                "type": "task_complete",
+                "turn_id": last_started[1].get("turn_id"),
+                "last_agent_message": last_agent_message,
+                "completed_at": now,
+                "duration_ms": max(0, (now - started_at) * 1000),
+                "time_to_first_token_ms": 0,
+            },
+        }
+        new_lines.append(json.dumps(event, ensure_ascii=False, separators=(",", ":")))
+        appended_task_complete = True
+
+    meta = {
+        "changed_outputs": changed_outputs,
+        "changed_reasoning": changed_reasoning,
+        "changed_compacted": changed_compacted,
+        "appended_task_complete": appended_task_complete,
+        "lines": len(new_lines),
+    }
+    return new_lines, meta
+
+
+def validate_lines(lines: list[str]) -> None:
+    for idx, line in enumerate(lines, 1):
+        json.loads(line)
+
+
+def pause_goal(session_id: str | None, apply: bool) -> bool:
+    if not session_id or not GOALS_DB.exists():
+        return False
+    try:
+        con = sqlite3.connect(GOALS_DB)
+        cur = con.execute("SELECT status FROM thread_goals WHERE thread_id=?", (session_id,))
+        row = cur.fetchone()
+        if not row or row[0] != "active":
+            con.close()
+            return False
+        if apply:
+            con.execute(
+                "UPDATE thread_goals SET status='paused', updated_at_ms=? WHERE thread_id=?",
+                (int(time.time() * 1000), session_id),
+            )
+            con.commit()
+        con.close()
+        return True
+    except sqlite3.Error:
+        return False
+
+
+def backup_file(path: Path) -> Path:
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    dest_dir = BACKUPS_DIR / f"codex-session-slim-{stamp}"
+    dest_dir.mkdir(parents=True, exist_ok=False)
+    dest = dest_dir / path.name
+    shutil.copy2(path, dest)
+    return dest
+
+
+def write_atomic(path: Path, lines: list[str]) -> None:
+    text = "\n".join(lines) + "\n"
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=str(path.parent), delete=False) as tmp:
+        tmp.write(text)
+        tmp_path = Path(tmp.name)
+    tmp_path.replace(path)
+
+
+def slim_one(path: Path, *, apply: bool, threshold: int, strip_reasoning: bool, pause: bool) -> SessionStats:
+    size_before = path.stat().st_size
+    backup_path = backup_file(path) if apply else None
+    lines, meta = build_slimmed_lines(path, threshold=threshold, strip_reasoning=strip_reasoning, backup_path=backup_path)
+    validate_lines(lines)
+    size_after = len(("\n".join(lines) + "\n").encode("utf-8"))
+    paused = False
+    sid = session_id_from_path(path)
+    if pause:
+        paused = pause_goal(sid, apply)
+    if apply:
+        write_atomic(path, lines)
+    return SessionStats(
+        path=path,
+        size_before=size_before,
+        size_after=size_after,
+        lines=meta["lines"],
+        changed_outputs=meta["changed_outputs"],
+        changed_reasoning=meta["changed_reasoning"],
+        changed_compacted=meta["changed_compacted"],
+        appended_task_complete=meta["appended_task_complete"],
+        paused_goal=paused,
+        backup_path=backup_path,
+    )
+
+
+def print_stats(stats: SessionStats) -> None:
+    print(stats.path)
+    print(f"  size: {human_bytes(stats.size_before)} -> {human_bytes(stats.size_after)} (saved {human_bytes(max(stats.saved, 0))})")
+    print(f"  lines: {stats.lines}")
+    print(
+        "  changes: "
+        f"tool_outputs={stats.changed_outputs}, reasoning={stats.changed_reasoning}, "
+        f"compacted={stats.changed_compacted}, appended_task_complete={stats.appended_task_complete}, "
+        f"paused_active_goal={stats.paused_goal}"
+    )
+    if stats.backup_path:
+        print(f"  backup: {stats.backup_path}")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Slim bloated Codex CLI rollout JSONL files.")
+    parser.add_argument("--project", help="Only sessions whose JSONL mentions this project path.")
+    parser.add_argument("--session", help="Session UUID or rollout filename fragment.")
+    parser.add_argument("--all", action="store_true", help="Consider all sessions.")
+    parser.add_argument("--min-size-mb", type=float, default=DEFAULT_LIMIT_MB, help="Only process sessions at least this large.")
+    parser.add_argument("--threshold", type=int, default=DEFAULT_THRESHOLD, help="Slim tool outputs larger than this many bytes.")
+    parser.add_argument("--strip-reasoning", action=argparse.BooleanOptionalAction, default=True, help="Remove encrypted reasoning blobs.")
+    parser.add_argument("--pause-goal", action=argparse.BooleanOptionalAction, default=True, help="Pause active goal for matching session.")
+    parser.add_argument("--apply", action="store_true", help="Write changes. Without this, only previews.")
+    parser.add_argument("--dry-run", action="store_true", help="Preview only.")
+    parser.add_argument("--latest", type=int, default=0, help="Limit to N newest matching sessions.")
+    args = parser.parse_args()
+
+    if not args.project and not args.session and not args.all:
+        parser.error("provide --project, --session, or --all")
+    if args.apply and args.dry_run:
+        parser.error("choose only one of --apply or --dry-run")
+
+    min_size = int(args.min_size_mb * 1024 * 1024)
+    paths = find_sessions(args.project, args.session, min_size=min_size)
+    if args.latest:
+        paths = paths[: args.latest]
+
+    if not paths:
+        print("No matching sessions found.")
+        return 0
+
+    print("mode:", "APPLY" if args.apply else "DRY-RUN")
+    for path in paths:
+        stats = slim_one(
+            path,
+            apply=args.apply,
+            threshold=args.threshold,
+            strip_reasoning=args.strip_reasoning,
+            pause=args.pause_goal,
+        )
+        print_stats(stats)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

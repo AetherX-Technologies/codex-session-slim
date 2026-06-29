@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REAL_CODEX="${CODEX_REAL_BIN:-/Users/blueice/.nvm/versions/node/v24.12.0/bin/codex}"
+SLIM="${CODEX_SESSION_SLIM_BIN:-/Users/blueice/.local/bin/codex-session-slim}"
+LIMIT_MB="${CODEX_SAFE_LIMIT_MB:-5}"
+
+cwd="$(pwd)"
+
+if [[ -x "$SLIM" ]]; then
+  report="$("$SLIM" --project "$cwd" --min-size-mb "$LIMIT_MB" --dry-run --latest 3 2>/dev/null || true)"
+  if [[ "$report" != "No matching sessions found." && -n "$report" ]]; then
+    echo "codex-safe: large Codex session history found for:"
+    echo "  $cwd"
+    echo
+    echo "$report"
+    echo
+    echo "Recommended before resuming old sessions:"
+    echo "  codex-session-slim --project \"$cwd\" --min-size-mb $LIMIT_MB --apply"
+    echo
+    echo "Starting Codex anyway. Use Ctrl-C now if you want to slim first."
+    sleep "${CODEX_SAFE_GRACE_SECONDS:-3}"
+  fi
+fi
+
+exec "$REAL_CODEX" "$@"
